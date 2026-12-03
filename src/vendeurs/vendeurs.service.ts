@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   Injectable,
+  InternalServerErrorException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { CryptoService } from '../common/crypto.service.js';
@@ -9,15 +11,15 @@ import { PrismaService } from '../prisma/prisma.service.js';
 export interface UpsertVendeurDto {
   prenom: string;
   nom: string;
-  email?: string;
-  telephone?: string;
-  adresse?: string;
-  codePostal?: string;
-  ville?: string;
-  dateNaissance?: string;
-  lieuNaissance?: string;
-  nationalite?: string;
-  nir?: string; // Reçu en clair depuis la Server Action, chiffré avant stockage
+  email?: string | null;
+  telephone?: string | null;
+  adresse?: string | null;
+  codePostal?: string | null;
+  ville?: string | null;
+  dateNaissance?: string | null;
+  lieuNaissance?: string | null;
+  nationalite?: string | null;
+  nir?: string | null; // Reçu en clair depuis la Server Action, chiffré avant stockage
   tauxCommissionBase?: number;
   fraisJournalierDef?: number;
   actif?: boolean;
@@ -25,10 +27,44 @@ export interface UpsertVendeurDto {
 
 @Injectable()
 export class VendeursService {
+  private readonly logger = new Logger(VendeursService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: CryptoService,
   ) {}
+
+  private cleanString(value: string | null | undefined): string | null {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  private describeNirInput(nir: string | null | undefined): string {
+    if (nir === undefined) return 'absent';
+    if (nir === null) return 'null';
+    if (typeof nir !== 'string') return `type-invalide(${typeof nir})`;
+    const trimmed = nir.trim();
+    if (!trimmed) return 'vide';
+    if (trimmed.includes('•') || trimmed.includes('*')) return 'masque-ignore';
+    return `fourni(len=${trimmed.length})`;
+  }
+
+  private encryptNirSafe(rawNir: string, context: string) {
+    try {
+      const result = this.crypto.encryptNir(rawNir);
+      this.logger.log(
+        `[${context}] NIR chiffré OK | last4=${result.nirLast4 ?? 'none'} | encryptedLen=${result.nirEncrypted?.length ?? 0}`,
+      );
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`[${context}] Échec encryptNir : ${msg}`);
+      throw new InternalServerErrorException(
+        'Erreur lors du chiffrement du numéro de sécurité sociale',
+      );
+    }
+  }
 
   private sanitizeVendeur(v: any) {
     const { nirEncrypted, ...rest } = v;
@@ -48,36 +84,68 @@ export class VendeursService {
 
   async findOneForContract(id: string) {
     const v = await this.prisma.vendeur.findUnique({ where: { id } });
-    if (!v) throw new NotFoundException('Vendeur introuvable');
+    if (!v) {
+      this.logger.warn(`[CONTRAT DATA] Vendeur introuvable id=${id}`);
+      throw new NotFoundException('Vendeur introuvable');
+    }
 
     const { nirEncrypted, ...rest } = v;
+    let nir = '';
+
+    if (nirEncrypted) {
+      try {
+        nir = this.crypto.decryptNir(nirEncrypted);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.error(`[CONTRAT DATA] Échec decryptNir id=${id} : ${msg}`);
+        throw new InternalServerErrorException(
+          'Impossible de déchiffrer le numéro de sécurité sociale',
+        );
+      }
+    }
+
+    this.logger.log(
+      `[CONTRAT DATA] id=${id} | hasNir=${Boolean(nirEncrypted)} | last4=${v.nirLast4 ?? 'none'}`,
+    );
+
     return {
       ...rest,
-      nir: nirEncrypted ? this.crypto.decryptNir(nirEncrypted) : '',
+      nir,
     };
   }
 
   async create(dto: UpsertVendeurDto) {
-    if (!dto.prenom?.trim() || !dto.nom?.trim()) {
+    const prenom = this.cleanString(dto.prenom);
+    const nom = this.cleanString(dto.nom);
+
+    if (!prenom || !nom) {
+      this.logger.warn('[CREATE] Rejeté : prénom ou nom manquant');
       throw new BadRequestException('Prénom et nom requis');
     }
 
-    const nirData = dto.nir?.trim()
-      ? this.crypto.encryptNir(dto.nir.trim())
-      : { nirEncrypted: null, nirLast4: null };
+    const nirState = this.describeNirInput(dto.nir);
+    this.logger.log(
+      `[CREATE] nom=${nom.toUpperCase()} prenom=${prenom} | nir=${nirState}`,
+    );
+
+    const trimmedNir = this.cleanString(dto.nir);
+    const nirData =
+      trimmedNir && !trimmedNir.includes('•') && !trimmedNir.includes('*')
+        ? this.encryptNirSafe(trimmedNir, 'CREATE')
+        : { nirEncrypted: null, nirLast4: null };
 
     const created = await this.prisma.vendeur.create({
       data: {
-        prenom: dto.prenom.trim(),
-        nom: dto.nom.trim().toUpperCase(),
-        email: dto.email?.trim() || null,
-        telephone: dto.telephone?.trim() || null,
-        adresse: dto.adresse?.trim() || null,
-        codePostal: dto.codePostal?.trim() || null,
-        ville: dto.ville?.trim() || null,
-        dateNaissance: dto.dateNaissance || null,
-        lieuNaissance: dto.lieuNaissance?.trim() || null,
-        nationalite: dto.nationalite?.trim() || 'Française',
+        prenom,
+        nom: nom.toUpperCase(),
+        email: this.cleanString(dto.email),
+        telephone: this.cleanString(dto.telephone),
+        adresse: this.cleanString(dto.adresse),
+        codePostal: this.cleanString(dto.codePostal),
+        ville: this.cleanString(dto.ville),
+        dateNaissance: this.cleanString(dto.dateNaissance),
+        lieuNaissance: this.cleanString(dto.lieuNaissance),
+        nationalite: this.cleanString(dto.nationalite) ?? 'Française',
         nirEncrypted: nirData.nirEncrypted,
         nirLast4: nirData.nirLast4,
         tauxCommissionBase: dto.tauxCommissionBase ?? 5,
@@ -86,45 +154,68 @@ export class VendeursService {
       },
     });
 
+    this.logger.log(
+      `[CREATE] Succès id=${created.id} | hasNir=${Boolean(created.nirEncrypted)} | last4=${created.nirLast4 ?? 'none'}`,
+    );
+
     return this.sanitizeVendeur(created);
   }
 
   async update(id: string, dto: Partial<UpsertVendeurDto>) {
+    const nirState = this.describeNirInput(dto.nir);
+    this.logger.log(
+      `[UPDATE] id=${id} | keys=[${Object.keys(dto ?? {}).join(',')}] | nir=${nirState}`,
+    );
+
     const existing = await this.prisma.vendeur.findUnique({ where: { id } });
-    if (!existing) throw new NotFoundException('Vendeur introuvable');
+    if (!existing) {
+      this.logger.warn(`[UPDATE] Vendeur introuvable id=${id}`);
+      throw new NotFoundException('Vendeur introuvable');
+    }
 
     let nirUpdate: { nirEncrypted?: string | null; nirLast4?: string | null } =
       {};
-    if (dto.nir !== undefined) {
-      nirUpdate = dto.nir.trim()
-        ? this.crypto.encryptNir(dto.nir.trim())
-        : { nirEncrypted: null, nirLast4: null };
+
+    const trimmedNir = this.cleanString(dto.nir);
+    if (trimmedNir && !trimmedNir.includes('•') && !trimmedNir.includes('*')) {
+      nirUpdate = this.encryptNirSafe(trimmedNir, `UPDATE:${id}`);
+    } else if (dto.nir !== undefined) {
+      this.logger.log(
+        `[UPDATE] id=${id} | NIR conservé tel quel (reçu=${nirState}, existantLast4=${existing.nirLast4 ?? 'none'})`,
+      );
     }
+
+    const prenom = this.cleanString(dto.prenom);
+    const nom = this.cleanString(dto.nom);
 
     const updated = await this.prisma.vendeur.update({
       where: { id },
       data: {
-        ...(dto.prenom !== undefined && { prenom: dto.prenom.trim() }),
-        ...(dto.nom !== undefined && { nom: dto.nom.trim().toUpperCase() }),
-        ...(dto.email !== undefined && { email: dto.email.trim() || null }),
+        ...(prenom ? { prenom } : {}),
+        ...(nom ? { nom: nom.toUpperCase() } : {}),
+        ...(dto.email !== undefined && {
+          email: this.cleanString(dto.email),
+        }),
         ...(dto.telephone !== undefined && {
-          telephone: dto.telephone.trim() || null,
+          telephone: this.cleanString(dto.telephone),
         }),
         ...(dto.adresse !== undefined && {
-          adresse: dto.adresse.trim() || null,
+          adresse: this.cleanString(dto.adresse),
         }),
         ...(dto.codePostal !== undefined && {
-          codePostal: dto.codePostal.trim() || null,
+          codePostal: this.cleanString(dto.codePostal),
         }),
-        ...(dto.ville !== undefined && { ville: dto.ville.trim() || null }),
+        ...(dto.ville !== undefined && {
+          ville: this.cleanString(dto.ville),
+        }),
         ...(dto.dateNaissance !== undefined && {
-          dateNaissance: dto.dateNaissance || null,
+          dateNaissance: this.cleanString(dto.dateNaissance),
         }),
         ...(dto.lieuNaissance !== undefined && {
-          lieuNaissance: dto.lieuNaissance.trim() || null,
+          lieuNaissance: this.cleanString(dto.lieuNaissance),
         }),
         ...(dto.nationalite !== undefined && {
-          nationalite: dto.nationalite.trim() || 'Française',
+          nationalite: this.cleanString(dto.nationalite) ?? 'Française',
         }),
         ...nirUpdate,
         ...(dto.tauxCommissionBase !== undefined && {
@@ -137,6 +228,10 @@ export class VendeursService {
       },
     });
 
+    this.logger.log(
+      `[UPDATE] Succès id=${id} | hasNir=${Boolean(updated.nirEncrypted)} | last4=${updated.nirLast4 ?? 'none'}`,
+    );
+
     return this.sanitizeVendeur(updated);
   }
 
@@ -145,11 +240,16 @@ export class VendeursService {
       where: { vendeurId: id },
     });
     if (countAff > 0) {
+      this.logger.warn(
+        `[DELETE] Refusé id=${id} : ${countAff} affectation(s) liée(s)`,
+      );
       throw new BadRequestException(
         'Ce vendeur est affecté à une ou plusieurs opérations. Désactivez-le plutôt que de le supprimer.',
       );
     }
+
     await this.prisma.vendeur.delete({ where: { id } });
+    this.logger.log(`[DELETE] Succès id=${id}`);
     return { ok: true };
   }
 }
